@@ -1618,6 +1618,44 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
         dst[i] = src[(size_t) idx * stride + i];
 }
 
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// For the six-block overlap grid, walk a blob at a time. Keeping four mapped
+// loads in flight avoids both the per-vector division and a load/store chain.
+__global__ void fetch_blobs_six_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                      uint4* __restrict__ dst, int per, const unsigned long long* __restrict__ dst2) {
+    constexpr int stride = 6 * 256;
+    const int count = *n;
+    for (int k = 0; k < count; ++k) {
+        const auto* s = reinterpret_cast<const uint4*>(src[k]);
+        auto* d = dst2 && dst2[k] ? reinterpret_cast<uint4*>(dst2[k]) : dst + (size_t) k * per;
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3 * stride < per; i += 4 * stride) {
+            const uint4 a = s[i], b = s[i + stride], c = s[i + 2 * stride], last = s[i + 3 * stride];
+            d[i] = a;
+            d[i + stride] = b;
+            d[i + 2 * stride] = c;
+            d[i + 3 * stride] = last;
+        }
+        for (; i < per; i += stride) d[i] = s[i];
+    }
+}
+
+bool fetch_six_ada() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    static thread_local int support[16] = {};
+    if (!support[dev]) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        support[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 66 ? 1 : -1;
+    }
+    return support[dev] > 0;
+}
+#endif
+
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
     const long long total = (long long) *n * per;
@@ -1734,6 +1772,13 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2, int blocks) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (blocks == 6 && blob_bytes > 0 && blob_bytes <= (1ll << 30) && fetch_six_ada()) {
+        fetch_blobs_six_kernel<<<6, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (int) (blob_bytes / 16), dst2);
+        check("fetch_blobs_six");
+        return;
+    }
+#endif
     const int grid = (blocks > 0 && blocks <= 48 * 8) ? blocks : (48 * 8);
     fetch_blobs_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
